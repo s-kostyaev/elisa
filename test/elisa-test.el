@@ -309,7 +309,7 @@
     (let* ((db (elisa--db))
            (col-id (elisa--ensure-collection db "c1"))
            (kind-id (elisa--kind-id db "file")))
-      (with-sqlite-transaction db
+      (elisa--with-transaction db
         (elisa--insert-chunk db kind-id col-id "/tmp/a" "h1" "" nil)
         (elisa--insert-chunk db kind-id col-id "/tmp/b" "h2" "valid chunk" nil))
       (cl-letf (((symbol-function 'elisa-embeddings)

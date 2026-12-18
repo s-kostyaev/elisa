@@ -571,11 +571,28 @@ FOREIGN KEY(collection_id) REFERENCES collections(rowid)
 	     (string= (nth 1 row) "collection_id"))
 	   (sqlite-select db "PRAGMA table_info(files);")))
 
+(defmacro elisa--with-transaction (db &rest body)
+  "Execute BODY inside a single SQLite transaction on DB.
+Avoids the Emacs 29.2 `with-sqlite-transaction' double-evaluation bug."
+  (declare (indent 1) (debug t))
+  (let ((db-sym (make-symbol "db"))
+	(ok-sym (make-symbol "ok")))
+    `(let ((,db-sym ,db)
+	   (,ok-sym nil))
+       (sqlite-transaction ,db-sym)
+       (unwind-protect
+	   (prog1
+	       (progn ,@body)
+	     (sqlite-commit ,db-sym)
+	     (setq ,ok-sym t))
+	 (unless ,ok-sym
+	   (sqlite-rollback ,db-sym))))))
+
 (defun elisa--migrate-files-table (db)
   "Migrate legacy `files' table in DB to include `collection_id' losslessly."
   (when (and (elisa--table-exists-p db "files")
 	     (not (elisa--files-has-collection-id-p db)))
-    (with-sqlite-transaction db
+    (elisa--with-transaction db
       (sqlite-execute db "DROP TABLE IF EXISTS files_new;")
       (sqlite-execute
        db
@@ -816,7 +833,7 @@ Return list of vectors."
 		      (let* ((texts (mapcar #'cdr new-items))
 			     (embeddings (when (elisa--table-exists-p db "data_embeddings")
 					   (elisa-embeddings texts))))
-			(with-sqlite-transaction db
+			(elisa--with-transaction db
 			  (cl-loop for item in new-items
 				   for idx from 0
 				   do (elisa--insert-chunk
@@ -1122,7 +1139,7 @@ When FORCE parse even if already parsed."
 		       (embeddings (when (and new-items
 					      (elisa--table-exists-p db "data_embeddings"))
 				     (elisa-embeddings new-texts))))
-		  (with-sqlite-transaction db
+		  (elisa--with-transaction db
 		    (cl-loop for item in new-items
 			     for idx from 0
 			     do (let ((rowid (elisa--insert-chunk
@@ -1173,7 +1190,7 @@ When FORCE parse even if already parsed."
 	 (files (elisa--file-list dir))
 	 (all-paths (delete-dups
 		     (apply #'append (mapcar #'elisa--path-candidates files)))))
-    (with-sqlite-transaction db
+    (elisa--with-transaction db
       (let ((delete-ids
 	     (flatten-tree
 	      (if all-paths
@@ -1473,7 +1490,7 @@ You can customize `elisa-searxng-url' to use non local instance."
 			(format "Embedding calculation failed for %s: %s"
 				url (error-message-string err))
 			"Verify `elisa-embeddings-provider' is reachable and retry."))))))
-	    (with-sqlite-transaction db
+	    (elisa--with-transaction db
 	      (cl-loop for item in new-items
 		       for idx from 0
 		       do (elisa--insert-chunk
@@ -2171,7 +2188,7 @@ It does nothing if buffer file not inside one of existing collections."
 		       "SELECT rowid FROM data WHERE collection_id = ?;"
 		       (list collection-id)))))
     (elisa-disable-collection col)
-    (with-sqlite-transaction db
+    (elisa--with-transaction db
       (sqlite-execute
        db
        "DELETE FROM files WHERE collection_id = ?;"
@@ -2204,7 +2221,7 @@ Find similar quotes in COLLECTIONS and add it to context."
 	 (empty-ids (flatten-tree
 		     (sqlite-select db "SELECT rowid FROM data WHERE data = '';"))))
     (when empty-ids
-      (with-sqlite-transaction db
+      (elisa--with-transaction db
 	(elisa--delete-data empty-ids)))
     (let* ((data-rows (sqlite-select db "SELECT rowid, data FROM data;"))
 	   (texts (mapcar #'cadr data-rows))
@@ -2215,7 +2232,7 @@ Find similar quotes in COLLECTIONS and add it to context."
       (when (elisa--vss-extensions-available-p)
 	(sqlite-execute db (elisa-data-embeddings-drop-table-sql))
 	(sqlite-execute db (elisa-data-embeddings-create-table-sql))
-	(with-sqlite-transaction db
+	(elisa--with-transaction db
 	  (while (< i len)
 	    (let ((rowid (nth i rowids))
 		  (embedding (nth i embeddings)))
