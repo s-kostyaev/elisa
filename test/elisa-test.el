@@ -1,6 +1,7 @@
 ;;; elisa-test.el --- Deterministic ERT tests for elisa -*- lexical-binding: t -*-
 
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
+;; Package-Requires: ((emacs "29.2") (ellama "0.11.2") (llm "0.18.1") (async "1.9.8") (plz "0.9"))
 
 ;;; Commentary:
 ;;
@@ -209,7 +210,7 @@
   (elisa-test--with-temp-db
     (elisa-create-empty-collection "alpha")
     (let ((err (should-error (elisa-remove-collection "does-not-exist"))))
-      (should (string-match-p "\\[elisa:contract\\]" (error-message-string err)))
+      (should (string-match-p "Elisa \\[contract\\]" (error-message-string err)))
       (should (string-match-p "alpha" (error-message-string err))))))
 
 (ert-deftest elisa-test-enable-all-collections-no-duplicates ()

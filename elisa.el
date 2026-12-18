@@ -396,9 +396,9 @@ If set, all quotes with similarity less than threshold will be filtered out."
   "Maximum number of questions answered per research topic."
   :type 'natnum)
 
-(defun elisa--signal-error (domain message next-action)
+(defun elisa--fail (domain message next-action)
   "Signal a domain-classified error for DOMAIN with MESSAGE and NEXT-ACTION."
-  (error "[elisa:%s] %s Next action: %s" domain message next-action))
+  (error "Elisa [%s]: %s  Next action: %s" domain message next-action))
 
 (defun elisa--canonical-path (path)
   "Return canonical form of local PATH, leaving URLs unchanged."
@@ -488,12 +488,12 @@ database."
     (make-directory elisa-db-directory t)
     (url-copy-file (elisa-sqlite-vss-download-url) file-name t)
     (let ((tar (or (executable-find elisa-tar-executable)
-		   (elisa--signal-error
+		   (elisa--fail
 		    "environment"
 		    (format "Tar executable %S not found." elisa-tar-executable)
 		    "Install tar or customize `elisa-tar-executable'."))))
       (unless (zerop (call-process tar nil nil nil "-xf" file-name))
-	(elisa--signal-error
+	(elisa--fail
 	 "environment"
 	 (format "Failed to extract %s with %s." file-name tar)
 	 "Check archive integrity and write permissions in `elisa-db-directory'.")))
@@ -645,7 +645,7 @@ Initialized lazily via `elisa--db' so loading `elisa' performs no I/O.")
 	  (setq elisa-db db)))))
 
 (defun elisa--sql-placeholders (count)
-  "Return SQL placeholder list of COUNT question marks."
+  "Return SQL placeholder list with COUNT parameter slots."
   (format "(%s)" (mapconcat (lambda (_) "?") (make-list count nil) ", ")))
 
 (defun elisa--ensure-collection (db name)
@@ -667,7 +667,7 @@ Initialized lazily via `elisa--db' so loading `elisa' performs no I/O.")
 	     (list name)))
       (let ((available (flatten-tree
 			(sqlite-select db "SELECT name FROM collections ORDER BY name;"))))
-	(elisa--signal-error
+	(elisa--fail
 	 "contract"
 	 (format "Unknown collection %S." name)
 	 (if available
@@ -683,7 +683,8 @@ Initialized lazily via `elisa--db' so loading `elisa' performs no I/O.")
 	 (list name))))
 
 (defun elisa--insert-chunk (db kind-id collection-id path hash text embedding)
-  "Insert a chunk into DB tables atomically and return its rowid.
+  "Insert a chunk into DB tables and return its rowid.
+Stores KIND-ID, COLLECTION-ID, PATH, HASH, TEXT, and optional EMBEDDING.
 Caller should wrap multiple inserts in `with-sqlite-transaction'."
   (sqlite-execute
    db
@@ -786,7 +787,7 @@ Return list of vectors."
       (condition-case err
 	  (info name (current-buffer))
 	(error
-	 (elisa--signal-error
+	 (elisa--fail
 	  "target"
 	  (format "Unable to open Info manual %S: %s" name (error-message-string err))
 	  "Check `Info-directory-list' or verify the manual name.")))
@@ -1238,7 +1239,7 @@ When FORCE parse even if already parsed."
 			   ("Accept-Encoding" . "gzip")
 			   ("User-Agent" . ,(url-http--user-agent-default-string))))
 	    (error
-	     (elisa--signal-error
+	     (elisa--fail
 	      "environment"
 	      (format "DuckDuckGo request failed: %s" (error-message-string err))
 	      "Check network access or switch `elisa-web-search-function' (e.g., `elisa-search-searxng').")))))
@@ -1246,7 +1247,7 @@ When FORCE parse even if already parsed."
 	(with-current-buffer buffer-name
 	  (goto-char (point-min))
 	  (unless (search-forward "<!DOCTYPE" nil t)
-	    (elisa--signal-error
+	    (elisa--fail
 	     "target"
 	     "DuckDuckGo did not return an HTML results page (possible rate limit or challenge)."
 	     "Retry later or switch `elisa-web-search-function' to `elisa-search-searxng'."))
@@ -1467,7 +1468,7 @@ You can customize `elisa-searxng-url' to use non local instance."
 		    (condition-case err
 			(elisa-embeddings texts)
 		      (error
-		       (elisa--signal-error
+		       (elisa--fail
 			"environment"
 			(format "Embedding calculation failed for %s: %s"
 				url (error-message-string err))
@@ -1655,7 +1656,7 @@ Call ON-DONE function after that."
     (unless (and (string-prefix-p root dir)
 		 (string-prefix-p root file)
 		 (not (string-equal dir root)))
-      (elisa--signal-error
+      (elisa--fail
        "policy"
        (format "Refusing to write research report outside %s." root)
        "Provide a plain theme and topic name without path traversal segments."))
@@ -1669,7 +1670,7 @@ Return the written file path."
 	 (dir (file-name-directory file)))
     (make-directory dir t)
     (unless (file-in-directory-p (file-truename dir) (file-truename root))
-      (elisa--signal-error
+      (elisa--fail
        "policy"
        (format "Resolved research report directory %s escapes %s." dir root)
        "Remove symlinks from the research output directory and retry."))
