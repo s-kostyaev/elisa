@@ -1,3 +1,8 @@
+* Version 1.2.0
+- Add deep research workflow with deterministic state progression, step budgets, and headless report generation.
+- Make database initialization lazy (no load-time I/O or network calls) with lossless per-collection ~files~ table migration.
+- Parameterize SQL queries, guard empty FTS5 queries, and ensure transactional ingestion and cleanup across ~files~, ~data~, ~data_embeddings~, and ~data_fts~.
+- Inject all serializable ~elisa-*~ custom variables in async workers, cancel progress timers on errors, and add deterministic ERT test suite.
 * Version 1.1.7
 - Fix batch embeddings calculation.
 * Version 1.1.6
