@@ -98,7 +98,9 @@
 ;; on context, instructions and user query.
 
 ;;; Code:
+(require 'cl-lib)
 (require 'ellama)
+(require 'ellama-context nil t)
 (require 'llm)
 (require 'llm-provider-utils)
 (require 'info)
@@ -108,6 +110,9 @@
 (require 'plz)
 (require 'json)
 (require 'sqlite)
+
+(declare-function sqlite-load-extension "sqlite.c" (db file))
+(declare-function make-llm-ollama "llm-ollama")
 
 (defgroup elisa nil
   "RAG implementation for `ellama'."
@@ -383,16 +388,51 @@ If set, all quotes with similarity less than threshold will be filtered out."
   "Force synchronous execution."
   :type 'boolean)
 
+(defcustom elisa-research-max-steps 50
+  "Maximum number of research question steps before stopping automatically."
+  :type 'natnum)
+
+(defcustom elisa-research-max-questions-per-topic 10
+  "Maximum number of questions answered per research topic."
+  :type 'natnum)
+
+(defun elisa--signal-error (domain message next-action)
+  "Signal a domain-classified error for DOMAIN with MESSAGE and NEXT-ACTION."
+  (error "[elisa:%s] %s Next action: %s" domain message next-action))
+
+(defun elisa--canonical-path (path)
+  "Return canonical form of local PATH, leaving URLs unchanged."
+  (if (elisa-url-p path)
+      path
+    (let ((expanded (expand-file-name path)))
+      (if (file-exists-p expanded)
+	  (file-truename expanded)
+	expanded))))
+
+(defun elisa--path-candidates (path)
+  "Return deduplicated path aliases for PATH to match legacy and canonical rows."
+  (if (elisa-url-p path)
+      (list path)
+    (delete-dups (list (elisa--canonical-path path)
+		       (expand-file-name path)
+		       path))))
+
 (defun elisa-get-mime-type (url)
-  "Return mime type for URL."
-  (ignore-errors (alist-get 'content-type
-			    (plz-response-headers
-			     (plz 'head url :as 'response)))))
+  "Return mime type for URL, or nil if unavailable."
+  (condition-case err
+      (when-let* ((resp (plz 'head url :as 'response))
+		  (content-type (alist-get 'content-type
+					   (plz-response-headers resp))))
+	(string-trim (car (split-string content-type ";"))))
+    (error
+     (message "[elisa:target] Failed to inspect MIME type for %s: %s"
+	      url (error-message-string err))
+     nil)))
 
 (defun elisa-supported-complex-document-p (path)
   "Check if PATH contain supported complex document."
   (if (elisa-url-p path)
-      (when-let ((mime-type (elisa-get-mime-type path)))
+      (when-let* ((mime-type (elisa-get-mime-type path)))
 	(cl-find mime-type
 		 elisa-supported-complex-document-mime-types :test #'string=))
     (cl-find (file-name-extension path)
@@ -447,7 +487,16 @@ database."
 	(default-directory elisa-db-directory))
     (make-directory elisa-db-directory t)
     (url-copy-file (elisa-sqlite-vss-download-url) file-name t)
-    (process-lines (executable-find elisa-tar-executable) "-xf" file-name)
+    (let ((tar (or (executable-find elisa-tar-executable)
+		   (elisa--signal-error
+		    "environment"
+		    (format "Tar executable %S not found." elisa-tar-executable)
+		    "Install tar or customize `elisa-tar-executable'."))))
+      (unless (zerop (call-process tar nil nil nil "-xf" file-name))
+	(elisa--signal-error
+	 "environment"
+	 (format "Failed to extract %s with %s." file-name tar)
+	 "Check archive integrity and write permissions in `elisa-db-directory'.")))
     (delete-file file-name))
   (elisa--reopen-db))
 
@@ -490,7 +539,12 @@ database."
 
 (defun elisa-files-create-table-sql ()
   "Generate sql for create files table."
-  "CREATE TABLE IF NOT EXISTS files (path TEXT UNIQUE, hash TEXT)")
+  "CREATE TABLE IF NOT EXISTS files (
+collection_id INTEGER,
+path TEXT,
+hash TEXT,
+UNIQUE(collection_id, path)
+);")
 
 (defun elisa-data-create-table-sql ()
   "Generate sql for create data table."
@@ -504,38 +558,158 @@ FOREIGN KEY(kind_id) REFERENCES kinds(rowid),
 FOREIGN KEY(collection_id) REFERENCES collections(rowid)
 );")
 
+(defun elisa--table-exists-p (db name)
+  "Return non-nil if table NAME exists in DB."
+  (not (null (sqlite-select
+	      db
+	      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?;"
+	      (list name)))))
+
+(defun elisa--files-has-collection-id-p (db)
+  "Return non-nil if `files' table in DB has a `collection_id' column."
+  (cl-some (lambda (row)
+	     (string= (nth 1 row) "collection_id"))
+	   (sqlite-select db "PRAGMA table_info(files);")))
+
+(defun elisa--migrate-files-table (db)
+  "Migrate legacy `files' table in DB to include `collection_id' losslessly."
+  (when (and (elisa--table-exists-p db "files")
+	     (not (elisa--files-has-collection-id-p db)))
+    (with-sqlite-transaction db
+      (sqlite-execute db "DROP TABLE IF EXISTS files_new;")
+      (sqlite-execute
+       db
+       "CREATE TABLE files_new (
+collection_id INTEGER,
+path TEXT,
+hash TEXT,
+UNIQUE(collection_id, path)
+);")
+      (when (elisa--table-exists-p db "data")
+	(sqlite-execute
+	 db
+	 "INSERT OR IGNORE INTO files_new (collection_id, path, hash)
+SELECT DISTINCT d.collection_id, f.path, f.hash
+FROM files AS f
+JOIN data AS d ON d.path = f.path
+WHERE d.collection_id IS NOT NULL;"))
+      (sqlite-execute
+       db
+       "INSERT OR IGNORE INTO files_new (collection_id, path, hash)
+SELECT 0, f.path, f.hash
+FROM files AS f
+WHERE NOT EXISTS (SELECT 1 FROM files_new AS n WHERE n.path = f.path);")
+      (sqlite-execute db "DROP TABLE files;")
+      (sqlite-execute db "ALTER TABLE files_new RENAME TO files;"))))
+
+(defun elisa--vss-extensions-available-p ()
+  "Return non-nil when both vector0 and vss0 extension files exist."
+  (and (file-exists-p (elisa--vector-path))
+       (file-exists-p (elisa--vss-path))))
+
 (defun elisa--init-db (db)
-  "Initialize elisa DB."
-  (if (not (file-exists-p (elisa--vss-path)))
-      (warn "Please run M-x `elisa-download-sqlite-vss' to use this package")
-    (sqlite-pragma db "PRAGMA journal_mode=WAL;")
+  "Initialize elisa DB without altering existing user data."
+  (sqlite-pragma db "PRAGMA journal_mode=WAL;")
+  (sqlite-execute db (elisa-embeddings-create-table-sql))
+  (sqlite-execute db (elisa-info-create-table-sql))
+  (sqlite-execute db (elisa-collections-create-table-sql))
+  (sqlite-execute db (elisa-kinds-create-table-sql))
+  (sqlite-execute db (elisa-fill-kinds-sql))
+  (sqlite-execute db (elisa-data-create-table-sql))
+  (sqlite-execute db (elisa-files-create-table-sql))
+  (elisa--migrate-files-table db)
+  (sqlite-execute db (elisa-data-fts-create-table-sql))
+  (cond
+   ((not (fboundp 'sqlite-load-extension))
+    (warn "Emacs was built without `sqlite-load-extension'; vector search is disabled"))
+   ((not (elisa--vss-extensions-available-p))
+    (warn "Missing sqlite-vss extensions (%s, %s); run M-x `elisa-download-sqlite-vss' to enable vector search"
+	  (elisa--vector-path) (elisa--vss-path)))
+   (t
     (sqlite-load-extension db (elisa--vector-path))
     (sqlite-load-extension db (elisa--vss-path))
-    (sqlite-execute db (elisa-embeddings-create-table-sql))
-    (sqlite-execute db (elisa-info-create-table-sql))
-    (sqlite-execute db (elisa-collections-create-table-sql))
-    (sqlite-execute db (elisa-kinds-create-table-sql))
-    (sqlite-execute db (elisa-fill-kinds-sql))
-    (sqlite-execute db (elisa-files-create-table-sql))
-    (sqlite-execute db (elisa-data-create-table-sql))
-    (sqlite-execute db (elisa-data-embeddings-create-table-sql))
-    (sqlite-execute db (elisa-data-fts-create-table-sql))))
+    (unless (elisa--table-exists-p db "data_embeddings")
+      (sqlite-execute db (elisa-data-embeddings-create-table-sql))))))
 
-(defvar elisa-db
-  (let ((_ (make-directory elisa-db-directory t))
-        (db (sqlite-open (file-name-concat elisa-db-directory "elisa.sqlite"))))
-    (elisa--init-db db)
-    db))
+(defvar elisa-db nil
+  "Active SQLite database connection for elisa.
+Initialized lazily via `elisa--db' so loading `elisa' performs no I/O.")
+
+(defun elisa--db ()
+  "Return the active SQLite database connection, initializing it lazily."
+  (or elisa-db
+      (progn
+	(make-directory elisa-db-directory t)
+	(let ((db (sqlite-open (file-name-concat elisa-db-directory "elisa.sqlite"))))
+	  (elisa--init-db db)
+	  (setq elisa-db db)))))
+
+(defun elisa--sql-placeholders (count)
+  "Return SQL placeholder list of COUNT question marks."
+  (format "(%s)" (mapconcat (lambda (_) "?") (make-list count nil) ", ")))
+
+(defun elisa--ensure-collection (db name)
+  "Ensure collection NAME exists in DB and return its rowid."
+  (sqlite-execute
+   db
+   "INSERT INTO collections (name) VALUES (?) ON CONFLICT DO NOTHING;"
+   (list name))
+  (caar (sqlite-select
+	 db
+	 "SELECT rowid FROM collections WHERE name = ?;"
+	 (list name))))
+
+(defun elisa--require-collection-id (db name)
+  "Return rowid for collection NAME in DB or signal a contract error."
+  (or (caar (sqlite-select
+	     db
+	     "SELECT rowid FROM collections WHERE name = ?;"
+	     (list name)))
+      (let ((available (flatten-tree
+			(sqlite-select db "SELECT name FROM collections ORDER BY name;"))))
+	(elisa--signal-error
+	 "contract"
+	 (format "Unknown collection %S." name)
+	 (if available
+	     (format "Use one of existing collections: %s, or create it with `elisa-create-empty-collection'."
+		     (mapconcat (lambda (c) (format "%S" c)) available ", "))
+	   "Create a collection first with `elisa-create-empty-collection' or `elisa-parse-directory'.")))))
+
+(defun elisa--kind-id (db name)
+  "Return rowid for kind NAME in DB."
+  (caar (sqlite-select
+	 db
+	 "SELECT rowid FROM kinds WHERE name = ?;"
+	 (list name))))
+
+(defun elisa--insert-chunk (db kind-id collection-id path hash text embedding)
+  "Insert a chunk into DB tables atomically and return its rowid.
+Caller should wrap multiple inserts in `with-sqlite-transaction'."
+  (sqlite-execute
+   db
+   "INSERT INTO data(kind_id, collection_id, path, hash, data) VALUES (?, ?, ?, ?, ?);"
+   (list kind-id collection-id path hash text))
+  (let ((rowid (caar (sqlite-select db "SELECT last_insert_rowid();"))))
+    (when (and rowid embedding (elisa--table-exists-p db "data_embeddings"))
+      (sqlite-execute
+       db
+       "INSERT INTO data_embeddings(rowid, embedding) VALUES (?, vector_from_json(json(?)));"
+       (list rowid (json-encode embedding))))
+    (when rowid
+      (sqlite-execute
+       db
+       "INSERT INTO data_fts(rowid, data) VALUES (?, ?);"
+       (list rowid text)))
+    rowid))
 
 (defun elisa-vector-to-sqlite (data)
   "Convert DATA to sqlite vector representation."
   (format "vector_from_json(json('%s'))" (json-encode data)))
 
 (defun elisa-sqlite-escape (string)
-  "Escape single quotes in STRING for sqlite."
+  "Escape single quotes and NUL bytes in STRING for sqlite."
   (let ((reps '(("'" . "''")
-                ("\\" . "\\\\")
-                ("\0" . "\n"))))
+		("\0" . "\n"))))
     (replace-regexp-in-string
      (regexp-opt (mapcar #'car reps))
      (lambda (str) (alist-get str reps nil nil #'string=))
@@ -607,27 +781,17 @@ Return list of vectors."
 
 (defun elisa-parse-info-manual (name collection-name)
   "Parse info manual with NAME and save index to COLLECTION-NAME."
-  (with-temp-buffer
-    (ignore-errors
-      (info name (current-buffer))
-      (let ((collection-id (or (caar (sqlite-select
-				      elisa-db
-				      (format
-				       "SELECT rowid FROM collections WHERE name = '%s';"
-				       collection-name)))
-			       (progn
-				 (sqlite-execute
-				  elisa-db
-				  (format
-				   "INSERT INTO collections (name) VALUES ('%s');"
-				   collection-name))
-				 (caar (sqlite-select
-					elisa-db
-					(format
-					 "SELECT rowid FROM collections WHERE name = '%s';"
-					 collection-name))))))
-	    (kind-id (caar (sqlite-select
-			    elisa-db "SELECT rowid FROM kinds WHERE name = 'info';")))
+  (let ((db (elisa--db)))
+    (with-temp-buffer
+      (condition-case err
+	  (info name (current-buffer))
+	(error
+	 (elisa--signal-error
+	  "target"
+	  (format "Unable to open Info manual %S: %s" name (error-message-string err))
+	  "Check `Info-directory-list' or verify the manual name.")))
+      (let ((collection-id (elisa--ensure-collection db collection-name))
+	    (kind-id (elisa--kind-id db "info"))
 	    (continue t)
 	    (parsed-nodes nil))
 	(while continue
@@ -635,64 +799,63 @@ Return list of vectors."
 					 (file-name-nondirectory Info-current-file))
 				    ") "
 				    Info-current-node))
-		 (chunks (elisa-split-semantically)))
-	    (if (not (cl-find node-name parsed-nodes :test 'string-equal))
+		 (chunks (elisa-filter-strings (elisa-split-semantically))))
+	    (if (not (cl-find node-name parsed-nodes :test #'string-equal))
 		(progn
-		  (mapc
-		   (lambda (text)
-		     (let* ((hash (secure-hash 'sha256 text))
-			    (embedding (llm-embedding elisa-embeddings-provider text))
-			    (rowid
-			     (if-let ((rowid (caar (sqlite-select
-						    elisa-db
-						    (format "SELECT rowid FROM data WHERE kind_id = %s AND collection_id = %s AND path = '%s' AND hash = '%s';"
-							    kind-id collection-id
-							    (elisa-sqlite-escape node-name) hash)))))
-				 nil
-			       (sqlite-execute
-				elisa-db
-				(format
-				 "INSERT INTO data(kind_id, collection_id, path, hash, data) VALUES (%s, %s, '%s', '%s', '%s');"
-				 kind-id collection-id
-				 (elisa-sqlite-escape node-name) hash (elisa-sqlite-escape text)))
-			       (caar (sqlite-select
-				      elisa-db
-				      (format "SELECT rowid FROM data WHERE kind_id = %s AND collection_id = %s AND path = '%s' AND hash = '%s';"
-					      kind-id collection-id
-					      (elisa-sqlite-escape node-name) hash))))))
-		       (when rowid
-			 (sqlite-execute
-			  elisa-db
-			  (format "INSERT INTO data_embeddings(rowid, embedding) VALUES (%s, %s);"
-				  rowid (elisa-vector-to-sqlite embedding)))
-			 (sqlite-execute
-			  elisa-db
-			  (format "INSERT INTO data_fts(rowid, data) VALUES (%s, '%s');"
-				  rowid (elisa-sqlite-escape text))))))
-		   chunks)
+		  (let ((new-items nil))
+		    (dolist (text chunks)
+		      (let ((hash (secure-hash 'sha256 text)))
+			(unless (caar (sqlite-select
+				       db
+				       "SELECT rowid FROM data WHERE kind_id = ? AND collection_id = ? AND path = ? AND hash = ?;"
+				       (list kind-id collection-id node-name hash)))
+			  (push (cons hash text) new-items))))
+		    (setq new-items (nreverse new-items))
+		    (when new-items
+		      (let* ((texts (mapcar #'cdr new-items))
+			     (embeddings (when (elisa--table-exists-p db "data_embeddings")
+					   (elisa-embeddings texts))))
+			(with-sqlite-transaction db
+			  (cl-loop for item in new-items
+				   for idx from 0
+				   do (elisa--insert-chunk
+				       db kind-id collection-id node-name
+				       (car item) (cdr item)
+				       (when embeddings (nth idx embeddings))))))))
 		  (push node-name parsed-nodes)
 		  (condition-case nil
-		      (funcall-interactively #'Info-forward-node)
+		      (Info-forward-node)
 		    (error
 		     (setq continue nil))))
 	      (setq continue nil))))))))
 
 (defun elisa--find-similar (text collections)
   "Find similar to TEXT results in COLLECTIONS.
-Return sqlite query.  For asyncronous execution."
-  (let* ((rowids (flatten-tree
-		  (sqlite-select
-		   elisa-db
-		   (format "SELECT rowid FROM data WHERE collection_id IN
- (
-SELECT rowid FROM collections WHERE name IN %s
-);"
-			   (elisa-sqlite-format-string-list collections)))))
-	 (query (format "WITH
+Return a query spec plist `(:sql SQL :params PARAMS)' or nil if no candidates."
+  (when collections
+    (let* ((db (elisa--db))
+	   (col-placeholders (elisa--sql-placeholders (length collections)))
+	   (rowids (flatten-tree
+		    (sqlite-select
+		     db
+		     (format "SELECT rowid FROM data WHERE collection_id IN (SELECT rowid FROM collections WHERE name IN %s);"
+			     col-placeholders)
+		     collections))))
+      (when rowids
+	(let* ((id-list (elisa-sqlite-format-int-list rowids))
+	       (fts-q (elisa-fts-query text))
+	       (has-fts (not (string-empty-p fts-q)))
+	       (has-vss (elisa--table-exists-p db "data_embeddings"))
+	       (limit (elisa-get-limit)))
+	  (cond
+	   ((and has-vss has-fts)
+	    (let ((vec-json (json-encode (llm-embedding elisa-embeddings-provider text))))
+	      (list
+	       :sql (format "WITH
 vector_search AS (
   SELECT rowid, distance
   FROM data_embeddings
-  WHERE vss_search(embedding, %s)
+  WHERE vss_search(embedding, vector_from_json(json(?)))
   ORDER BY distance ASC
   LIMIT 40
 ),
@@ -706,7 +869,7 @@ semantic_search AS (
 keyword_search AS (
   SELECT rowid, RANK () OVER (ORDER BY bm25(data_fts) ASC) AS rank
   FROM data_fts
-  WHERE rowid in %s and data_fts MATCH '%s'
+  WHERE rowid IN %s AND data_fts MATCH ?
   ORDER BY bm25(data_fts) ASC
   LIMIT 20
 ),
@@ -718,20 +881,39 @@ SELECT
 FROM semantic_search
 FULL OUTER JOIN keyword_search ON semantic_search.rowid = keyword_search.rowid
 ORDER BY score DESC
-LIMIT %d
+LIMIT ?
 )
-SELECT
-  hybrid_search.rowid
-FROM hybrid_search
-;
-"
-			(elisa-vector-to-sqlite
-			 (llm-embedding elisa-embeddings-provider text))
-			(elisa-sqlite-format-int-list rowids)
-			(elisa-sqlite-format-int-list rowids)
-			(elisa-fts-query text)
-			(elisa-get-limit))))
-    query))
+SELECT hybrid_search.rowid FROM hybrid_search;"
+			    id-list id-list)
+	       :params (list vec-json fts-q limit))))
+	   (has-vss
+	    (let ((vec-json (json-encode (llm-embedding elisa-embeddings-provider text))))
+	      (list
+	       :sql (format "WITH
+vector_search AS (
+  SELECT rowid, distance
+  FROM data_embeddings
+  WHERE vss_search(embedding, vector_from_json(json(?)))
+  ORDER BY distance ASC
+  LIMIT 40
+)
+SELECT rowid
+FROM vector_search
+WHERE rowid IN %s
+ORDER BY distance ASC
+LIMIT ?;"
+			    id-list)
+	       :params (list vec-json limit))))
+	   (has-fts
+	    (list
+	     :sql (format "SELECT rowid
+FROM data_fts
+WHERE rowid IN %s AND data_fts MATCH ?
+ORDER BY bm25(data_fts) ASC
+LIMIT ?;"
+			  id-list)
+	     :params (list fts-q limit)))
+	   (t nil)))))))
 
 (defun elisa-find-similar (text collections on-done)
   "Find similar to TEXT results in COLLECTIONS.
@@ -859,13 +1041,11 @@ than T, it will be packed into single semantic chunk."
 		   elisa-ignore-patterns-files))))
 
 (defun elisa--text-file-p (filename)
-  "Check if FILENAME contain text."
-  (or (and (get-file-buffer filename) t) ;; if file opened assume it text
-      (with-current-buffer (find-file-noselect filename t t)
-	(prog1
-	    ;; if there is null byte in file, file is binary
-	    (not (search-forward "\0" nil t 1))
-	  (kill-buffer)))))
+  "Check if FILENAME contain text without opening an interactive buffer."
+  (or (and (get-file-buffer filename) t)
+      (with-temp-buffer
+	(insert-file-contents-literally filename nil 0 8192)
+	(not (search-forward "\0" nil t 1)))))
 
 (defun elisa--file-list (directory)
   "List of files to parse in DIRECTORY."
@@ -885,121 +1065,137 @@ than T, it will be packed into single semantic chunk."
 (defun elisa-parse-file (collection-id path &optional force)
   "Parse file PATH for COLLECTION-ID.
 When FORCE parse even if already parsed."
-  (let* ((opened (get-file-buffer path))
-	 (buf (if (elisa-supported-complex-document-p path)
-		  (funcall elisa-complex-file-extraction-function path)
-		(or opened (find-file-noselect path t t))))
-	 (hash (secure-hash 'sha256 buf))
-	 (prev-hash (caar (sqlite-select
-			   elisa-db
-			   (format "SELECT hash FROM files WHERE path = '%s';"
-				   (elisa-sqlite-escape path))))))
-    (when (or force
-	      (not prev-hash)
-	      (not (string-equal hash prev-hash)))
-      (with-current-buffer buf
-	(let ((chunks (elisa-split-semantically))
-	      (old-row-ids
-	       (flatten-tree (sqlite-select
-			      elisa-db
-			      (format "SELECT rowid FROM data WHERE path = '%s';"
-				      (elisa-sqlite-escape path)))))
-	      (row-ids nil)
-	      (kind-id (caar (sqlite-select
-			      elisa-db
-			      "SELECT rowid FROM kinds WHERE name = 'file';"))))
-	  ;; remove old data
-	  (when prev-hash
-	    (sqlite-execute
-	     elisa-db
-	     (format "DELETE FROM files WHERE path = '%s';"
-		     (elisa-sqlite-escape path))))
-	  ;; add new data
-          (dolist (text chunks)
-            (let* ((hash (secure-hash 'sha256 text))
-		   (rowid
-		    (if-let ((rowid (caar (sqlite-select
-					   elisa-db
-					   (format "SELECT rowid FROM data WHERE kind_id = %s AND collection_id = %s AND path = '%s' AND hash = '%s';"
-						   kind-id collection-id
-						   (elisa-sqlite-escape path) hash)))))
-			(progn
-			  (push rowid row-ids)
-			  nil)
-		      (sqlite-execute
-		       elisa-db
-		       (format
-			"INSERT INTO data(kind_id, collection_id, path, hash, data) VALUES (%s, %s, '%s', '%s', '%s');"
-			kind-id collection-id
-			(elisa-sqlite-escape path) hash (elisa-sqlite-escape text)))
-		      (caar (sqlite-select
-			     elisa-db
-			     (format "SELECT rowid FROM data WHERE kind_id = %s AND collection_id = %s AND path = '%s' AND hash = '%s';"
-				     kind-id collection-id
-				     (elisa-sqlite-escape path) hash))))))
-	      (when rowid
-		(sqlite-execute
-		 elisa-db
-		 (format "INSERT INTO data_embeddings(rowid, embedding) VALUES (%s, %s);"
-			 rowid (elisa-vector-to-sqlite
-				(llm-embedding elisa-embeddings-provider text))))
-		(sqlite-execute
-		 elisa-db
-		 (format "INSERT INTO data_fts(rowid, data) VALUES (%s, '%s');"
-			 rowid (elisa-sqlite-escape text)))
-		(push rowid row-ids))))
-	  ;; remove old data
-	  (when row-ids
-	    (let ((delete-rows (cl-remove-if (lambda (id)
-					       (cl-find id row-ids))
-					     old-row-ids)))
-	      (elisa--delete-data delete-rows)))
-	  ;; save hash to files table
-	  (sqlite-execute
-	   elisa-db
-	   (format "INSERT INTO files (path, hash) VALUES ('%s', '%s');"
-		   (elisa-sqlite-escape path) hash)))))
-    ;; kill buffer if it was not open before parsing
-    (when (not opened)
-      (kill-buffer buf))))
+  (let* ((db (elisa--db))
+	 (canonical-path (elisa--canonical-path path))
+	 (path-candidates (elisa--path-candidates path))
+	 (placeholders (elisa--sql-placeholders (length path-candidates)))
+	 (complex-p (elisa-supported-complex-document-p path))
+	 (opened (unless complex-p (get-file-buffer canonical-path)))
+	 (temp-buf nil)
+	 (buf (cond
+	       (complex-p
+		(setq temp-buf (funcall elisa-complex-file-extraction-function path)))
+	       (opened opened)
+	       (t
+		(setq temp-buf (generate-new-buffer " *elisa-parse-file*"))
+		(with-current-buffer temp-buf
+		  (insert-file-contents canonical-path))
+		temp-buf))))
+    (unwind-protect
+	(when (buffer-live-p buf)
+	  (let* ((file-hash (secure-hash 'sha256 buf))
+		 (prev-hash (caar (sqlite-select
+				   db
+				   (format "SELECT hash FROM files WHERE collection_id = ? AND path IN %s LIMIT 1;"
+					   placeholders)
+				   (cons collection-id path-candidates)))))
+	    (when (or force
+		      (not prev-hash)
+		      (not (string-equal file-hash prev-hash)))
+	      (let* ((chunks (with-current-buffer buf
+			       (elisa-filter-strings (elisa-split-semantically))))
+		     (old-row-ids
+		      (flatten-tree
+		       (sqlite-select
+			db
+			(format "SELECT rowid FROM data WHERE collection_id = ? AND path IN %s;"
+				placeholders)
+			(cons collection-id path-candidates))))
+		     (kind-id (elisa--kind-id db "file"))
+		     (row-ids nil)
+		     (new-items nil))
+		(dolist (text chunks)
+		  (let* ((chunk-hash (secure-hash 'sha256 text))
+			 (existing (caar (sqlite-select
+					  db
+					  (format "SELECT rowid FROM data WHERE kind_id = ? AND collection_id = ? AND path IN %s AND hash = ? LIMIT 1;"
+						  placeholders)
+					  (append (list kind-id collection-id)
+						  path-candidates
+						  (list chunk-hash))))))
+		    (if existing
+			(push existing row-ids)
+		      (push (cons chunk-hash text) new-items))))
+		(setq new-items (nreverse new-items))
+		(let* ((new-texts (mapcar #'cdr new-items))
+		       (embeddings (when (and new-items
+					      (elisa--table-exists-p db "data_embeddings"))
+				     (elisa-embeddings new-texts))))
+		  (with-sqlite-transaction db
+		    (cl-loop for item in new-items
+			     for idx from 0
+			     do (let ((rowid (elisa--insert-chunk
+					      db kind-id collection-id canonical-path
+					      (car item) (cdr item)
+					      (when embeddings (nth idx embeddings)))))
+				  (when rowid
+				    (push rowid row-ids))))
+		    (let ((delete-rows (cl-remove-if (lambda (id)
+						       (memq id row-ids))
+						     old-row-ids)))
+		      (elisa--delete-data delete-rows))
+		    (sqlite-execute
+		     db
+		     (format "DELETE FROM files WHERE collection_id = ? AND path IN %s;"
+			     placeholders)
+		     (cons collection-id path-candidates))
+		    (sqlite-execute
+		     db
+		     "INSERT OR REPLACE INTO files (collection_id, path, hash) VALUES (?, ?, ?);"
+		     (list collection-id canonical-path file-hash))))))))
+      (when (and temp-buf (buffer-live-p temp-buf))
+	(kill-buffer temp-buf)))))
 
 (defun elisa--delete-from-table (table ids)
   "Delete IDS from TABLE."
-  (sqlite-execute
-   elisa-db
-   (format "DELETE FROM %s WHERE rowid IN %s;"
-	   table
-	   (elisa-sqlite-format-int-list ids))))
+  (when ids
+    (let ((db (elisa--db)))
+      (when (elisa--table-exists-p db table)
+	(sqlite-execute
+	 db
+	 (format "DELETE FROM %s WHERE rowid IN %s;"
+		 table
+		 (elisa-sqlite-format-int-list ids)))))))
 
 (defun elisa--delete-data (ids)
   "Delete data with IDS."
-  (elisa--delete-from-table "data_fts" ids)
-  (elisa--delete-from-table "data_embeddings" ids)
-  (elisa--delete-from-table "data" ids))
+  (when ids
+    (elisa--delete-from-table "data_fts" ids)
+    (elisa--delete-from-table "data_embeddings" ids)
+    (elisa--delete-from-table "data" ids)))
 
 (defun elisa-parse-directory (dir)
-  "Parse DIR as new collection syncronously."
+  "Parse DIR as new collection synchronously."
   (setq dir (expand-file-name dir))
-  (let* ((collection-id (progn
-			  (sqlite-execute
-			   elisa-db
-			   (format
-			    "INSERT INTO collections (name) VALUES ('%s') ON CONFLICT DO NOTHING;"
-			    (elisa-sqlite-escape dir)))
-			  (caar (sqlite-select
-				 elisa-db
-				 (format
-				  "SELECT rowid FROM collections WHERE name = '%s';"
-				  (elisa-sqlite-escape dir))))))
+  (let* ((db (elisa--db))
+	 (collection-id (elisa--ensure-collection db dir))
 	 (files (elisa--file-list dir))
-	 (delete-ids (flatten-tree
-		      (sqlite-select
-		       elisa-db
-		       (format
-			"SELECT rowid FROM data WHERE collection_id = %d AND path NOT IN %s;"
-			collection-id
-			(elisa-sqlite-format-string-list files))))))
-    (elisa--delete-data delete-ids)
+	 (all-paths (delete-dups
+		     (apply #'append (mapcar #'elisa--path-candidates files)))))
+    (with-sqlite-transaction db
+      (let ((delete-ids
+	     (flatten-tree
+	      (if all-paths
+		  (sqlite-select
+		   db
+		   (format "SELECT rowid FROM data WHERE collection_id = ? AND path NOT IN %s;"
+			   (elisa--sql-placeholders (length all-paths)))
+		   (cons collection-id all-paths))
+		(sqlite-select
+		 db
+		 "SELECT rowid FROM data WHERE collection_id = ?;"
+		 (list collection-id))))))
+	(elisa--delete-data delete-ids)
+	(if all-paths
+	    (sqlite-execute
+	     db
+	     (format "DELETE FROM files WHERE collection_id = ? AND path NOT IN %s;"
+		     (elisa--sql-placeholders (length all-paths)))
+	     (cons collection-id all-paths))
+	  (sqlite-execute
+	   db
+	   "DELETE FROM files WHERE collection_id = ?;"
+	   (list collection-id)))))
     (dolist (file files)
       (message "parsing %s" file)
       (elisa-parse-file collection-id file))))
@@ -1013,6 +1209,15 @@ When FORCE parse even if already parsed."
 		      (expand-file-name dir)))))
 
 (defvar eww-accept-content-types)
+(defvar ellama-long-lines-length)
+
+(defun elisa--shr-width ()
+  "Return safe `shr-width' compatible with both old and new `ellama'."
+  (- (if (and (boundp 'ellama-long-lines-length)
+	      (numberp ellama-long-lines-length))
+	 ellama-long-lines-length
+       100)
+     5))
 
 (defun elisa-search-on (prompt site)
   "Search on SITE for PROMPT using duckduckgo."
@@ -1026,29 +1231,42 @@ When FORCE parse even if already parsed."
   "Search duckduckgo for PROMPT and return list of urls."
   (require 'eww)
   (let* ((url (format "https://duckduckgo.com/html/?q=%s" (url-hexify-string prompt)))
-	 (buffer-name (plz 'get url :as 'buffer
-			:headers `(("Accept" . ,eww-accept-content-types)
-				   ("Accept-Encoding" . "gzip")
-				   ("User-Agent" . ,(url-http--user-agent-default-string))))))
-    (with-current-buffer buffer-name
-      (goto-char (point-min))
-      (search-forward "<!DOCTYPE")
-      (beginning-of-line)
-      (cl-remove-if
-       #'string-empty-p
-       (cl-remove-duplicates
-	(mapcar
-	 (lambda (el)
-	   (when el
-	     (string-trim-right
-	      (url-unhex-string
-	       (cdar (url-parse-args (or (dom-attr el 'href) ""))))
-	      "[&\\?].*")))
-	 (dom-by-tag
-	  (libxml-parse-html-region
-	   (point) (point-max))
-	  'a))
-	:test #'string-equal)))))
+	 (buffer-name
+	  (condition-case err
+	      (plz 'get url :as 'buffer
+		:headers `(("Accept" . ,eww-accept-content-types)
+			   ("Accept-Encoding" . "gzip")
+			   ("User-Agent" . ,(url-http--user-agent-default-string))))
+	    (error
+	     (elisa--signal-error
+	      "environment"
+	      (format "DuckDuckGo request failed: %s" (error-message-string err))
+	      "Check network access or switch `elisa-web-search-function' (e.g., `elisa-search-searxng').")))))
+    (unwind-protect
+	(with-current-buffer buffer-name
+	  (goto-char (point-min))
+	  (unless (search-forward "<!DOCTYPE" nil t)
+	    (elisa--signal-error
+	     "target"
+	     "DuckDuckGo did not return an HTML results page (possible rate limit or challenge)."
+	     "Retry later or switch `elisa-web-search-function' to `elisa-search-searxng'."))
+	  (beginning-of-line)
+	  (cl-remove-if
+	   #'string-empty-p
+	   (cl-remove-duplicates
+	    (mapcar
+	     (lambda (el)
+	       (when el
+		 (when-let* ((raw-href (dom-attr el 'href))
+			     (parsed (cdar (url-parse-args raw-href))))
+		   (string-trim-right (url-unhex-string parsed) "[&\\?].*"))))
+	     (dom-by-tag
+	      (libxml-parse-html-region
+	       (point) (point-max))
+	      'a))
+	    :test #'string-equal)))
+      (when (buffer-live-p buffer-name)
+	(kill-buffer buffer-name)))))
 
 (defun elisa-starts-with-lowercase-p (string)
   "Check if STRING start with lowercase character."
@@ -1084,7 +1302,7 @@ When FORCE parse even if already parsed."
 	 (url (format "%s/tika" (string-trim-right elisa-tika-url "/")))
 	 (buf (plz 'put url :body (list 'file new-file) :as 'buffer))
 	 (shr-use-fonts nil)
-	 (shr-width (- ellama-long-lines-length 5))
+	 (shr-width (elisa--shr-width))
 	 (data (with-current-buffer buf
 		 (libxml-parse-html-region (point-min) (point-max))))
 	 (prev-elt nil))
@@ -1124,16 +1342,21 @@ You can customize `elisa-searxng-url' to use non local instance."
       (mapcar (lambda (el) (alist-get 'url el))))))
 
 (defun elisa-get-webpage-buffer (url)
-  "Get buffer with URL content."
+  "Get buffer with URL content, or nil when fetch fails."
   (require 'eww)
-  (let ((buffer-name (ignore-errors
-		       (plz 'get url :as 'buffer
-			 :headers `(("Accept" . ,eww-accept-content-types)
-				    ("Accept-Encoding" . "gzip")
-				    ("User-Agent" . ,(url-http--user-agent-default-string))))))
+  (let ((buffer-name
+	 (condition-case err
+	     (plz 'get url :as 'buffer
+	       :headers `(("Accept" . ,eww-accept-content-types)
+			  ("Accept-Encoding" . "gzip")
+			  ("User-Agent" . ,(url-http--user-agent-default-string))))
+	   (error
+	    (message "[elisa:target] Failed to fetch %s: %s"
+		     url (error-message-string err))
+	    nil)))
 	;; fix one word lines for async execution
 	(shr-use-fonts nil)
-	(shr-width (- ellama-long-lines-length 5)))
+	(shr-width (elisa--shr-width)))
     (when buffer-name
       (with-current-buffer buffer-name
 	(goto-char (point-min))
@@ -1141,8 +1364,11 @@ You can customize `elisa-searxng-url' to use non local instance."
             (search-forward "<html" nil t))
 	(beginning-of-line)
 	(kill-region (point-min) (point))
-	(ignore-errors
-	  (shr-insert-document (libxml-parse-html-region (point-min) (point-max))))
+	(condition-case err
+	    (shr-insert-document (libxml-parse-html-region (point-min) (point-max)))
+	  (error
+	   (message "[elisa:target] Failed to render HTML for %s: %s"
+		    url (error-message-string err))))
 	(goto-char (point-min))
 	(or (search-forward "<!DOCTYPE" nil t)
             (search-forward "<html" nil t))
@@ -1180,7 +1406,7 @@ You can customize `elisa-searxng-url' to use non local instance."
 		  (text (cl-second row)))
 	      `(("id" . ,id) ("text" . ,text))))
 	  (sqlite-select
-	   elisa-db
+	   (elisa--db)
 	   (format
 	    "SELECT rowid, data FROM data WHERE rowid IN %s;"
 	    (elisa-sqlite-format-int-list ids))))))
@@ -1220,67 +1446,80 @@ You can customize `elisa-searxng-url' to use non local instance."
 
 (defun elisa--parse-web-page (collection-id url)
   "Parse URL into collection with COLLECTION-ID."
-  (let ((kind-id (caar (sqlite-select
-			elisa-db "SELECT rowid FROM kinds WHERE name = 'web';"))))
+  (let* ((db (elisa--db))
+	 (kind-id (elisa--kind-id db "web")))
     (message "collecting data from %S..." url)
     (if (elisa-supported-complex-document-p url)
 	(elisa-parse-file collection-id url)
-      (dolist (chunk (elisa-extact-webpage-chunks url))
-	(when-let* ((hash (secure-hash 'sha256 chunk))
-		    (embedding (ignore-errors (llm-embedding elisa-embeddings-provider chunk)))
-		    (rowid
-		     (if-let ((rowid (caar (sqlite-select
-					    elisa-db
-					    (format "SELECT rowid FROM data WHERE kind_id = %s AND collection_id = %s AND path = '%s' AND hash = '%s';" kind-id collection-id url hash)))))
-			 nil
-		       (sqlite-execute
-			elisa-db
-			(format
-			 "INSERT INTO data(kind_id, collection_id, path, hash, data) VALUES (%s, %s, '%s', '%s', '%s');"
-			 kind-id collection-id url hash (elisa-sqlite-escape chunk)))
-		       (caar (sqlite-select
-			      elisa-db
-			      (format "SELECT rowid FROM data WHERE kind_id = %s AND collection_id = %s AND path = '%s' AND hash = '%s';" kind-id collection-id url hash))))))
-	  (when rowid
-	    (sqlite-execute
-	     elisa-db
-	     (format "INSERT INTO data_embeddings(rowid, embedding) VALUES (%s, %s);"
-		     rowid (elisa-vector-to-sqlite embedding)))
-	    (sqlite-execute
-	     elisa-db
-	     (format "INSERT INTO data_fts(rowid, data) VALUES (%s, '%s');"
-		     rowid (elisa-sqlite-escape chunk)))))))))
+      (let ((new-items nil))
+	(dolist (chunk (elisa-filter-strings (elisa-extact-webpage-chunks url)))
+	  (let ((hash (secure-hash 'sha256 chunk)))
+	    (unless (caar (sqlite-select
+			   db
+			   "SELECT rowid FROM data WHERE kind_id = ? AND collection_id = ? AND path = ? AND hash = ?;"
+			   (list kind-id collection-id url hash)))
+	      (push (cons hash chunk) new-items))))
+	(setq new-items (nreverse new-items))
+	(when new-items
+	  (let* ((texts (mapcar #'cdr new-items))
+		 (embeddings
+		  (when (elisa--table-exists-p db "data_embeddings")
+		    (condition-case err
+			(elisa-embeddings texts)
+		      (error
+		       (elisa--signal-error
+			"environment"
+			(format "Embedding calculation failed for %s: %s"
+				url (error-message-string err))
+			"Verify `elisa-embeddings-provider' is reachable and retry."))))))
+	    (with-sqlite-transaction db
+	      (cl-loop for item in new-items
+		       for idx from 0
+		       do (elisa--insert-chunk
+			   db kind-id collection-id url
+			   (car item) (cdr item)
+			   (when embeddings (nth idx embeddings)))))))))))
 
 (defun elisa--web-search (prompt &optional collection)
-  "Search the web for PROMPT.  Parse result to COLLECTION if provided.
-Return sqlite query that extract data for adding to context."
-  (let ((col (or collection prompt)))
-    (sqlite-execute
-     elisa-db
-     (format
-      "INSERT INTO collections (name) VALUES ('%s') ON CONFLICT DO NOTHING;"
-      (elisa-sqlite-escape col)))
-    (let* ((collection-id (caar (sqlite-select
-				 elisa-db
-				 (format
-				  "SELECT rowid FROM collections WHERE name = '%s';"
-				  (elisa-sqlite-escape col)))))
-	   (urls (funcall elisa-web-search-function prompt))
-	   (collected-pages 0))
-      (dolist (url urls)
-	(when (<= collected-pages elisa-web-pages-limit)
-	  (elisa--parse-web-page collection-id url)
-	  (cl-incf collected-pages))))))
+  "Search the web for PROMPT.  Parse result to COLLECTION if provided."
+  (let* ((db (elisa--db))
+	 (col (or collection prompt))
+	 (collection-id (elisa--ensure-collection db col))
+	 (urls (funcall elisa-web-search-function prompt))
+	 (collected-pages 0))
+    (dolist (url urls)
+      (when (< collected-pages elisa-web-pages-limit)
+	(elisa--parse-web-page collection-id url)
+	(cl-incf collected-pages)))))
 
-(defun elisa--rewrite-prompt (prompt action)
+(defun elisa--session-for-id (session-id)
+  "Return live Ellama session for SESSION-ID, or nil."
+  (when-let* ((id (or session-id ellama--current-session-id))
+	      (buf (ellama-get-session-buffer id)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+	ellama--current-session))))
+
+(defun elisa--set-session-research-data (session-id research-data)
+  "Persist RESEARCH-DATA under `:elisa' in SESSION-ID.
+Preserves all non-`:elisa' keys already stored in session extra data."
+  (when-let* ((id (or session-id ellama--current-session-id))
+	      (buf (ellama-get-session-buffer id)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+	(when ellama--current-session
+	  (let ((extra (copy-sequence (ellama-session-extra ellama--current-session))))
+	    (setf (ellama-session-extra ellama--current-session)
+		  (plist-put extra :elisa research-data)))
+	  (ellama--save-session))))))
+
+(defun elisa--rewrite-prompt (prompt action &optional session-id)
   "Rewrite PROMPT if `elisa-prompt-rewriting-enabled'.
-Call ACTION with new prompt."
-  (let ((session (and ellama--current-session-id
-		      (with-current-buffer (ellama-get-session-buffer
-					    ellama--current-session-id)
-			ellama--current-session))))
+Call ACTION with new prompt.  Optional SESSION-ID scopes the rewrite session."
+  (let* ((sid (or session-id ellama--current-session-id))
+	 (session (elisa--session-for-id sid)))
     (if (and elisa-prompt-rewriting-enabled
-	     ellama--current-session-id
+	     session
 	     (string= (llm-name (ellama-session-provider session))
 		      (llm-name elisa-chat-provider)))
 	(with-current-buffer (get-buffer-create (make-temp-name "elisa"))
@@ -1293,19 +1532,22 @@ Call ACTION with new prompt."
       (funcall action prompt))))
 
 ;;;###autoload
-(defun elisa-web-search (prompt)
-  "Search the web for PROMPT."
+(defun elisa-web-search (prompt &optional session-id)
+  "Search the web for PROMPT.
+Optional SESSION-ID scopes async callbacks to the originating session."
   (interactive "sAsk elisa with web search: ")
-  (elisa--rewrite-prompt prompt #'elisa--web-search-internal))
+  (let ((sid (or session-id ellama--current-session-id)))
+    (elisa--rewrite-prompt
+     prompt
+     (lambda (rewritten)
+       (elisa--web-search-internal rewritten sid))
+     sid)))
 
-(defun elisa--web-search-internal (prompt)
-  "Search the web for PROMPT."
+(defun elisa--web-search-internal (prompt &optional session-id)
+  "Search the web for PROMPT scoped to optional SESSION-ID."
   (message "searching the web")
-  (let* ((session-id ellama--current-session-id)
-	 (session (when session-id
-		    (with-current-buffer
-			(ellama-get-session-buffer session-id)
-		      ellama--current-session)))
+  (let* ((sid (or session-id ellama--current-session-id))
+	 (session (elisa--session-for-id sid))
 	 (research-data (when session (plist-get (ellama-session-extra session) :elisa)))
 	 (theme (when research-data (plist-get research-data :theme))))
     (elisa--async-do
@@ -1313,7 +1555,7 @@ Call ACTION with new prompt."
      (lambda (_)
        (elisa-find-similar
 	prompt (list (or theme prompt))
-	(lambda (query) (elisa-retrieve-ask query prompt)))))))
+	(lambda (query) (elisa-retrieve-ask query prompt sid)))))))
 
 (defun elisa--research-fill-context (lst on-done)
   "Search the web for every prompt in LST and fill relevant data to context.
@@ -1344,9 +1586,10 @@ Call ON-DONE function after that."
        (ellama-context-add-text "No related documents found."))
      (funcall callback))))
 
-(defun elisa--extract-topic-content (topic)
-  "Extract TOPIC content from current research session."
-  (let* ((buf (ellama-get-session-buffer ellama--current-session-id))
+(defun elisa--extract-topic-content (topic &optional session-id)
+  "Extract TOPIC content from research session SESSION-ID."
+  (let* ((sid (or session-id ellama--current-session-id))
+	 (buf (ellama-get-session-buffer sid))
 	 (content (with-current-buffer buf
 		    (save-mark-and-excursion
 		      (save-match-data
@@ -1391,6 +1634,49 @@ Call ON-DONE function after that."
 	       links))
      "\n")))
 
+(defun elisa--sanitize-path-component (name)
+  "Sanitize NAME into a safe single path component."
+  (let* ((raw (if (stringp name) name ""))
+	 (cleaned (replace-regexp-in-string
+		   "[/\\\\\0\n\r\t]+" "-"
+		   (replace-regexp-in-string "\\.\\." "-" raw)))
+	 (collapsed (replace-regexp-in-string "-+" "-" cleaned))
+	 (trimmed (string-trim collapsed "[ .-]+" "[ .-]+")))
+    (if (string-empty-p trimmed) "untitled" trimmed)))
+
+(defun elisa--research-report-path (theme topic)
+  "Build a containment-checked report file path for THEME and TOPIC."
+  (let* ((root (file-name-as-directory
+		(expand-file-name (file-name-concat elisa-db-directory "research"))))
+	 (safe-theme (elisa--sanitize-path-component theme))
+	 (safe-topic (elisa--sanitize-path-component topic))
+	 (dir (file-name-as-directory (expand-file-name safe-theme root)))
+	 (file (expand-file-name (concat safe-topic ".org") dir)))
+    (unless (and (string-prefix-p root dir)
+		 (string-prefix-p root file)
+		 (not (string-equal dir root)))
+      (elisa--signal-error
+       "policy"
+       (format "Refusing to write research report outside %s." root)
+       "Provide a plain theme and topic name without path traversal segments."))
+    file))
+
+(defun elisa--write-research-report (theme topic content)
+  "Write rendered report CONTENT for THEME and TOPIC headlessly.
+Return the written file path."
+  (let* ((root (expand-file-name (file-name-concat elisa-db-directory "research")))
+	 (file (elisa--research-report-path theme topic))
+	 (dir (file-name-directory file)))
+    (make-directory dir t)
+    (unless (file-in-directory-p (file-truename dir) (file-truename root))
+      (elisa--signal-error
+       "policy"
+       (format "Resolved research report directory %s escapes %s." dir root)
+       "Remove symlinks from the research output directory and retry."))
+    (with-temp-file file
+      (insert content))
+    file))
+
 (defun elisa--generate-topic-report (theme topic content sources)
   "Generate TOPIC report based on provided CONTENT and SOURCES.
 TOPIC is a part of THEME."
@@ -1412,30 +1698,84 @@ corresponds to the source number.
 </LOG>" topic sources content)
    :provider elisa-chat-provider
    :on-done (lambda (report)
-	      (let* ((dir (file-name-concat
-			   elisa-db-directory
-			   "research"
-			   theme))
-		     (file (file-name-concat dir (concat topic ".org"))))
-		(make-directory dir
-				t)
-		(with-current-buffer (find-file-noselect file t)
-		  (insert (ellama--translate-markdown-to-org-filter report))
-		  (save-buffer)
-		  (display-buffer (current-buffer)))))))
+	      (let ((file (elisa--write-research-report
+			   theme topic
+			   (ellama--translate-markdown-to-org-filter report))))
+		(message "Saved research report to %s" file)))))
 
 ;;;###autoload
-(defun elisa-research-continue ()
-  "Continue current research."
+(defun elisa-research-continue (&optional session-id)
+  "Continue current research in optional SESSION-ID."
   (interactive)
-  (let* ((session (with-current-buffer
-		      (ellama-get-session-buffer ellama--current-session-id)
-		    ellama--current-session))
-	 (research-data (plist-get (ellama-session-extra session) :elisa))
+  (let* ((sid (or session-id ellama--current-session-id))
+	 (session (elisa--session-for-id sid))
+	 (research-data (when session (plist-get (ellama-session-extra session) :elisa)))
 	 (topics (plist-get research-data :topics))
 	 (topic (car topics))
 	 (question (car (plist-get topic :questions))))
-    (elisa-web-search question)))
+    (when question
+      (elisa-web-search question sid))))
+
+(defun elisa--research-advance-state (research-data open-questions filter-fn similar-fn)
+  "Advance RESEARCH-DATA deterministically after answering the current question.
+OPEN-QUESTIONS is the list of newly extracted follow-up questions.
+FILTER-FN is called as (funcall FILTER-FN THEME TOPIC NEW-QUESTIONS) when new
+non-duplicate questions exist.  SIMILAR-FN compares two questions for semantic
+duplication.
+Return a plist `(:state NEW-DATA :action ACTION :completed-topic TOPIC-STR)',
+where ACTION is one of `continue', `next-topic', `done', or `budget-exceeded'."
+  (let* ((theme (plist-get research-data :theme))
+	 (topics (plist-get research-data :topics))
+	 (topic (car topics))
+	 (other-topics (cdr topics))
+	 (topic-str (when topic (plist-get topic :topic)))
+	 (old-questions (when topic (plist-get topic :questions)))
+	 (current-question (car old-questions))
+	 (remaining-questions (cdr old-questions))
+	 (prev-processed (plist-get research-data :processed-questions))
+	 (processed-questions (if current-question
+				  (cons current-question prev-processed)
+				prev-processed))
+	 (step-count (1+ (or (plist-get research-data :step-count) 0)))
+	 (topic-steps (1+ (or (plist-get topic :answered-count) 0)))
+	 (topic-budget-hit (and (> elisa-research-max-questions-per-topic 0)
+				(>= topic-steps elisa-research-max-questions-per-topic)))
+	 (new-open
+	  (when (and topic-str (not topic-budget-hit))
+	    (let ((seen (append processed-questions remaining-questions))
+		  (acc nil))
+	      (dolist (q open-questions)
+		(when (and (stringp q)
+			   (not (elisa-string-empty-p q))
+			   (not (cl-member q seen :test similar-fn)))
+		  (push q seen)
+		  (push q acc)))
+	      (nreverse acc))))
+	 (accepted-new (when (and new-open filter-fn)
+			 (funcall filter-fn theme topic-str new-open)))
+	 (next-questions (unless topic-budget-hit
+			   (append remaining-questions accepted-new)))
+	 (new-topics (if next-questions
+			 (cons (list :topic topic-str
+				     :questions next-questions
+				     :answered-count topic-steps)
+			       other-topics)
+		       other-topics))
+	 (new-state (list :theme theme
+			  :topics new-topics
+			  :processed-questions processed-questions
+			  :step-count step-count))
+	 (global-budget-hit (and (> elisa-research-max-steps 0)
+				 (>= step-count elisa-research-max-steps)))
+	 (action (cond
+		  ((or (not theme) (not new-topics)) 'done)
+		  (global-budget-hit 'budget-exceeded)
+		  ((not next-questions) 'next-topic)
+		  (t 'continue))))
+    (list :state new-state
+	  :action action
+	  :completed-topic (when (or (not next-questions) (eq action 'done))
+			     topic-str))))
 
 (defun elisa--filter-questions (theme topic questions)
   "Filter QUESTIONS by importance and relevance to THEME and TOPIC."
@@ -1477,114 +1817,73 @@ corresponds to the source number.
       :object-type 'plist)
      :checks))))
 
-(defun elisa-research-finish-step (response)
-  "Finish research step.  Handle RESPONSE."
-  (ellama-extract-string-list-async
-   "open questions"
-   (lambda (open-questions)
-     (let* ((session (with-current-buffer
-			 (ellama-get-session-buffer ellama--current-session-id)
-		       ellama--current-session))
-	    (research-data (when session (plist-get (ellama-session-extra session) :elisa)))
-	    (theme (when research-data (plist-get research-data :theme)))
-	    (topics (when research-data (plist-get research-data :topics)))
-	    (topic (when topics (car topics)))
-	    (other-topics (when topics (cdr topics)))
-	    (topic-str (when topic (plist-get topic :topic)))
-	    (old-questions (when topic (plist-get topic :questions)))
-	    (reversed-questions (when old-questions (reverse old-questions)))
-	    (processed-questions (cons
-				  (car old-questions)
-				  (when research-data
-				    (plist-get research-data :processed-questions))))
-	    (testfn (when topic-str (ellama-make-semantic-similar-p-with-context
-				     (format
-				      "Research.
-Theme: %s
-Topic: %s"
-				      theme topic-str))))
-	    ;; TODO: make questions filling async
-	    (filtered-open-questions (cl-remove-if
-				      (lambda (q)
-					(cl-member q processed-questions :test testfn))
-				      open-questions))
-	    (questions (when (and topic-str filtered-open-questions)
-			 (elisa--filter-questions
-			  theme
-			  topic-str
-			  (cdr (reverse (progn
-					  (dolist (q filtered-open-questions)
-					    (cl-pushnew
-					     q
-					     reversed-questions
-					     :test testfn))
-					  reversed-questions))))))
-	    (new-topics (if questions (cons `(:topic ,topic-str :questions ,questions)
-					    other-topics)
-			  other-topics))
-	    (session-data `(:elisa (:theme ,theme
-					   :topics ,new-topics
-					   :processed-questions ,processed-questions))))
-       (when session
-	 (setf (ellama-session-extra (with-current-buffer
-					 (ellama-get-session-buffer ellama--current-session-id)
-				       ellama--current-session))
-	       session-data))
-       (with-current-buffer (ellama-get-session-buffer ellama--current-session-id)
-	 (ellama--save-session))
-       (ellama-context-reset)
-       (if (and theme
-		(not new-topics))
-	   (progn
-	     (let* ((content (elisa--extract-topic-content topic-str))
-		    (links (elisa--extract-links content))
-		    (sources (elisa--create-sources-list links)))
-	       (elisa--generate-topic-report theme topic-str content sources))
-	     ;; TODO: write theme report generation
-	     (message "generate report: %s" theme)
-	     (message "show report to user")
-	     (message "research for \"%s\" done" theme))
-	 (if (and theme
-		  (not questions))
-	     (progn
-	       (let* ((content (elisa--extract-topic-content topic-str))
-		      (links (elisa--extract-links content))
-		      (sources (elisa--create-sources-list links)))
-		 (elisa--generate-topic-report theme topic-str content sources))
-	       (elisa-generate-questions)
-	       (elisa-research-continue))
-	   (when theme (elisa-research-continue))))))
-   response))
+(defun elisa-research-finish-step (response &optional session-id)
+  "Finish research step.  Handle RESPONSE for optional SESSION-ID."
+  (let ((sid (or session-id ellama--current-session-id)))
+    (ellama-extract-string-list-async
+     "open questions"
+     (lambda (open-questions)
+       (let* ((session (elisa--session-for-id sid))
+	      (research-data (when session (plist-get (ellama-session-extra session) :elisa)))
+	      (theme (plist-get research-data :theme))
+	      (topic-str (plist-get (car (plist-get research-data :topics)) :topic))
+	      (testfn (if topic-str
+			  (ellama-make-semantic-similar-p-with-context
+			   (format "Research.\nTheme: %s\nTopic: %s" theme topic-str))
+			#'string-equal))
+	      (transition (elisa--research-advance-state
+			   research-data open-questions #'elisa--filter-questions testfn))
+	      (new-state (plist-get transition :state))
+	      (action (plist-get transition :action))
+	      (completed-topic (plist-get transition :completed-topic)))
+	 (when session
+	   (elisa--set-session-research-data sid new-state))
+	 (ellama-context-reset)
+	 (when (and theme completed-topic)
+	   (let* ((content (elisa--extract-topic-content completed-topic sid))
+		  (links (elisa--extract-links content))
+		  (sources (elisa--create-sources-list links)))
+	     (elisa--generate-topic-report theme completed-topic content sources)))
+	 (pcase action
+	   ('done
+	    (when theme
+	      (message "research for \"%s\" done" theme)))
+	   ('budget-exceeded
+	    (message "research for \"%s\" reached step limit (%d)"
+		     theme elisa-research-max-steps))
+	   ('next-topic
+	    (elisa-generate-questions sid))
+	   ('continue
+	    (elisa-research-continue sid)))))
+     response)))
 
-(defun elisa-retrieve-ask (query prompt)
-  "Retrieve data with QUERY and ask elisa for PROMPT."
-  (elisa-retrieve-and-call-callback
-   query
-   prompt
-   (lambda ()
-     (if-let* ((session-id ellama--current-session-id)
-	       (session (when session-id
-			  (with-current-buffer
-			      (ellama-get-session-buffer session-id)
-			    ellama--current-session)))
-	       (research-data (plist-get (ellama-session-extra session) :elisa))
-	       (theme (plist-get research-data :theme))
-	       (topics (plist-get research-data :topics))
-	       (topic (car topics))
-	       (other-topics (cdr topics))
-	       (topic-str (plist-get topic :topic)))
+(defun elisa-retrieve-ask (query prompt &optional session-id)
+  "Retrieve data with QUERY and ask elisa for PROMPT in optional SESSION-ID."
+  (let ((sid (or session-id ellama--current-session-id)))
+    (elisa-retrieve-and-call-callback
+     query
+     prompt
+     (lambda ()
+       (if-let* ((session (elisa--session-for-id sid))
+		 (research-data (plist-get (ellama-session-extra session) :elisa))
+		 (theme (plist-get research-data :theme))
+		 (topics (plist-get research-data :topics))
+		 (topic (car topics))
+		 (topic-str (plist-get topic :topic)))
+	   (ellama-chat
+	    (format elisa-research-question-prompt-template theme topic-str prompt)
+	    nil :provider elisa-chat-provider
+	    :on-done (lambda (response)
+		       (elisa-research-finish-step response sid)))
 	 (ellama-chat
-	  (format elisa-research-question-prompt-template theme topic-str prompt)
-	  nil :provider elisa-chat-provider :on-done #'elisa-research-finish-step)
-       (ellama-chat
-	(format elisa-chat-prompt-template prompt)
-	nil :provider elisa-chat-provider)))))
+	  (format elisa-chat-prompt-template prompt)
+	  nil :provider elisa-chat-provider))))))
 
 (defun elisa--add-data-to-context (row)
   "Add data from ROW to the context."
-  (when-let ((kind (cl-first row))
-             (path (cl-second row))
-             (text (cl-third row)))
+  (when-let* ((kind (cl-first row))
+	      (path (cl-second row))
+	      (text (cl-third row)))
     (pcase kind
       ("web"
        (ellama-context-add-webpage-quote-noninteractive path path text))
@@ -1595,19 +1894,28 @@ Topic: %s"
 
 (defun elisa--retrieve-ids (query prompt)
   "Retrieve IDs based on QUERY and PROMPT."
-  (let* ((raw-ids (flatten-tree (sqlite-select elisa-db query)))
-	 (ids (if elisa-reranker-enabled
-		  (elisa-rerank prompt raw-ids)
-		(take elisa-limit raw-ids))))
-    (when ids
-      (sqlite-select
-       elisa-db
-       (format
-	"SELECT k.name, d.path, d.data
+  (when query
+    (let* ((db (elisa--db))
+	   (raw-ids (flatten-tree
+		     (cond
+		      ((stringp query)
+		       (sqlite-select db query))
+		      ((and (listp query) (plist-get query :sql))
+		       (sqlite-select db (plist-get query :sql)
+				      (plist-get query :params)))
+		      (t nil))))
+	   (ids (if elisa-reranker-enabled
+		    (elisa-rerank prompt raw-ids)
+		  (take elisa-limit raw-ids))))
+      (when ids
+	(sqlite-select
+	 db
+	 (format
+	  "SELECT k.name, d.path, d.data
 	FROM data AS d
 	LEFT JOIN kinds k ON k.rowid = d.kind_id
 	WHERE d.rowid in %s;"
-	(elisa-sqlite-format-int-list ids))))))
+	  (elisa-sqlite-format-int-list ids)))))))
 
 (defun elisa--info-valid-p (name)
   "Return NAME if info is valid."
@@ -1659,12 +1967,21 @@ Topic: %s"
 
 (defun elisa--reopen-db ()
   "Reopen database."
-  (let ((db (sqlite-open (file-name-concat elisa-db-directory "elisa.sqlite"))))
-    (elisa--init-db db)
-    (setq elisa-db db)))
+  (when elisa-db
+    (ignore-errors (sqlite-close elisa-db))
+    (setq elisa-db nil))
+  (elisa--db))
+
+(defconst elisa--async-include-regexp
+  "\\`\\(?:elisa-\\|ellama-long-lines-length\\'\\|load-path\\'\\|Info-directory-list\\'\\)"
+  "Regexp of variables injected into `elisa--async-do' worker processes.")
+
+(defconst elisa--async-exclude-regexp
+  "\\`elisa-db\\'"
+  "Regexp of variables excluded from `elisa--async-do' worker processes.")
 
 (defun elisa--async-do (func &optional on-done)
-  "Do FUNC asyncronously.
+  "Do FUNC asynchronously.
 Call ON-DONE callback with result as an argument after FUNC evaluation done."
   (if elisa-force-sync
       (if on-done
@@ -1676,45 +1993,42 @@ Call ON-DONE callback with result as an argument after FUNC evaluation done."
 					       "elisa async processing")))
 	   (timer (run-at-time t 0.2 (lambda () (progress-reporter-update reporter)))))
       (async-start `(lambda ()
-		      ,(async-inject-variables "elisa-embeddings-provider")
-		      ,(async-inject-variables "elisa-db-directory")
-		      ,(async-inject-variables "elisa-find-executable")
-		      ,(async-inject-variables "elisa-tar-executable")
-		      ,(async-inject-variables "elisa-prompt-rewriting-enabled")
-		      ,(async-inject-variables "elisa-batch-embeddings-enabled")
-		      ,(async-inject-variables "elisa-batch-size")
-		      ,(async-inject-variables "elisa-rewrite-prompt-template")
-		      ,(async-inject-variables "elisa-semantic-split-function")
-		      ,(async-inject-variables "elisa-webpage-extraction-function")
-		      ,(async-inject-variables "elisa-supported-complex-document-extensions")
-		      ,(async-inject-variables "elisa-complex-file-extraction-function")
-		      ,(async-inject-variables "elisa-web-search-function")
-		      ,(async-inject-variables "elisa-tika-url")
-		      ,(async-inject-variables "elisa-searxng-url")
-		      ,(async-inject-variables "elisa-web-pages-limit")
-		      ,(async-inject-variables "elisa-breakpoint-threshold-amount")
-		      ,(async-inject-variables "elisa-pandoc-executable")
-		      ,(async-inject-variables "ellama-long-lines-length")
-		      ,(async-inject-variables "elisa-reranker-enabled")
-		      ,(async-inject-variables "elisa-sqlite-vector-path")
-		      ,(async-inject-variables "elisa-sqlite-vss-path")
-		      ,(async-inject-variables "load-path")
-		      ,(async-inject-variables "Info-directory-list")
-		      (require 'elisa)
-		      (,func))
+		      (condition-case err
+			  (progn
+			    ,(async-inject-variables
+			      elisa--async-include-regexp
+			      nil
+			      elisa--async-exclude-regexp)
+			    (require 'elisa)
+			    (list :ok (,func)))
+			(error
+			 (list :error (error-message-string err)))))
 		   (lambda (res)
-		     (cancel-timer timer)
-		     (progress-reporter-done reporter)
-		     (sqlite-close elisa-db)
-		     (elisa--reopen-db)
-		     (when on-done
-		       (funcall on-done res)))))))
+		     (unwind-protect
+			 (progn
+			   (when (timerp timer)
+			     (cancel-timer timer))
+			   (progress-reporter-done reporter)
+			   (when elisa-db
+			     (elisa--reopen-db)))
+		       (pcase res
+			 (`(:error ,msg)
+			  (message "[elisa:environment] Async task failed: %s" msg))
+			 (`(:ok ,val)
+			  (when on-done
+			    (funcall on-done val)))
+			 (_
+			  (when on-done
+			    (funcall on-done res))))))))))
 
 (defun elisa-extact-webpage-chunks (url)
   "Extract semantic chunks for webpage fetched from URL."
-  (when-let ((buf (funcall elisa-webpage-extraction-function url)))
-    (with-current-buffer buf
-      (elisa-split-semantically))))
+  (when-let* ((buf (funcall elisa-webpage-extraction-function url)))
+    (unwind-protect
+	(with-current-buffer buf
+	  (elisa-split-semantically))
+      (when (buffer-live-p buf)
+	(kill-buffer buf)))))
 
 ;;;###autoload
 (defun elisa-async-parse-builtin-manuals ()
@@ -1744,7 +2058,7 @@ It does nothing if buffer file not inside one of existing collections."
   (interactive)
   (when-let* ((collections (flatten-tree
 			    (sqlite-select
-			     elisa-db
+			     (elisa--db)
 			     "SELECT name FROM collections;")))
 	      (dirs (cl-remove-if-not #'file-directory-p collections))
 	      (file (buffer-file-name))
@@ -1782,9 +2096,9 @@ It does nothing if buffer file not inside one of existing collections."
 		     (cl-find c elisa-enabled-collections :test #'string=))
 		   (flatten-tree
 		    (sqlite-select
-		     elisa-db
+		     (elisa--db)
 		     "SELECT name FROM collections;")))))))
-    (push col elisa-enabled-collections)))
+    (cl-pushnew col elisa-enabled-collections :test #'string=)))
 
 ;;;###autoload
 (defun elisa-enable-all-collections ()
@@ -1793,22 +2107,16 @@ It does nothing if buffer file not inside one of existing collections."
   (let ((all-collections
 	 (flatten-tree
 	  (sqlite-select
-	   elisa-db
+	   (elisa--db)
 	   "SELECT DISTINCT name FROM collections;"))))
-    (setq elisa-enabled-collections
-	  (cl-set-difference all-collections elisa-enabled-collections :test #'string=))
-    (mapc #'elisa-enable-collection all-collections)))
+    (dolist (col all-collections)
+      (cl-pushnew col elisa-enabled-collections :test #'string=))))
 
 ;;;###autoload
 (defun elisa-create-empty-collection (&optional collection)
   "Create new empty COLLECTION."
   (interactive "sNew collection name: ")
-  (save-window-excursion
-    (sqlite-execute
-     elisa-db
-     (format
-      "INSERT INTO collections (name) VALUES ('%s') ON CONFLICT DO NOTHING;"
-      (elisa-sqlite-escape collection)))))
+  (elisa--ensure-collection (elisa--db) collection))
 
 ;;;###autoload
 (defun elisa-add-file-to-collection (file collection)
@@ -1820,13 +2128,9 @@ It does nothing if buffer file not inside one of existing collections."
      "Enable collection: "
      (flatten-tree
       (sqlite-select
-       elisa-db
+       (elisa--db)
        "SELECT name FROM collections;")))))
-  (let ((collection-id (caar (sqlite-select
-			      elisa-db
-			      (format
-			       "SELECT rowid FROM collections WHERE name = '%s';"
-			       (elisa-sqlite-escape collection))))))
+  (let ((collection-id (elisa--require-collection-id (elisa--db) collection)))
     (elisa--async-do (lambda () (elisa-parse-file collection-id file)))))
 
 ;;;###autoload
@@ -1834,65 +2138,48 @@ It does nothing if buffer file not inside one of existing collections."
   "Add webpage by URL to COLLECTION."
   (interactive
    (list
-    (if-let ((url (or (thing-at-point 'url)
-                      (shr-url-at-point nil))))
-        url
+    (if-let* ((url (or (thing-at-point 'url)
+		       (shr-url-at-point nil))))
+	url
       (read-string "Enter URL you want to summarize: "))
     (completing-read
      "Enable collection: "
      (flatten-tree
       (sqlite-select
-       elisa-db
+       (elisa--db)
        "SELECT name FROM collections;")))))
-  (let ((collection-id (caar (sqlite-select
-			      elisa-db
-			      (format
-			       "SELECT rowid FROM collections WHERE name = '%s';"
-			       (elisa-sqlite-escape collection))))))
+  (let ((collection-id (elisa--require-collection-id (elisa--db) collection)))
     (elisa--async-do (lambda () (elisa--parse-web-page collection-id url)))))
 
 ;;;###autoload
 (defun elisa-remove-collection (&optional collection)
   "Remove COLLECTION."
   (interactive)
-  (let* ((col (or collection
+  (let* ((db (elisa--db))
+	 (col (or collection
 		  (completing-read
-		   "Enable collection: "
+		   "Remove collection: "
 		   (flatten-tree
 		    (sqlite-select
-		     elisa-db
+		     db
 		     "SELECT name FROM collections;")))))
-	 (collection-id (caar (sqlite-select
-			       elisa-db
-			       (format
-				"SELECT rowid FROM collections WHERE name = '%s';"
-				(elisa-sqlite-escape col)))))
+	 (collection-id (elisa--require-collection-id db col))
 	 (delete-ids (flatten-tree
 		      (sqlite-select
-		       elisa-db
-		       (format
-			"SELECT rowid FROM data WHERE collection_id = %d;"
-			collection-id)))))
+		       db
+		       "SELECT rowid FROM data WHERE collection_id = ?;"
+		       (list collection-id)))))
     (elisa-disable-collection col)
-    (when (file-directory-p col)
-      (let ((files
-	     (flatten-tree
-	      (sqlite-select
-	       elisa-db
-	       (format
-		"SELECT DISTINCT path FROM data WHERE collection_id = %d;"
-		collection-id)))))
-	(sqlite-execute
-	 elisa-db
-	 (format
-	  "DELETE FROM files WHERE path IN %s;"
-	  (elisa-sqlite-format-string-list files)))))
-    (elisa--delete-data delete-ids)
-    (sqlite-execute
-     elisa-db
-     (format
-      "DELETE FROM collections WHERE rowid = %d;"
-      collection-id))))
+    (with-sqlite-transaction db
+      (sqlite-execute
+       db
+       "DELETE FROM files WHERE collection_id = ?;"
+       (list collection-id))
+      (elisa--delete-data delete-ids)
+      (sqlite-execute
+       db
+       "DELETE FROM collections WHERE rowid = ?;"
+       (list collection-id)))))
 
 (defun elisa--gen-chat (&optional collections)
   "Generate function for chat with elisa based on COLLECTIONS."
@@ -1912,26 +2199,30 @@ Find similar quotes in COLLECTIONS and add it to context."
 
 (defun elisa-recalculate-embeddings ()
   "Recalculate and save new embeddings after embedding provider change."
-  (sqlite-execute elisa-db "DELETE FROM data WHERE data = '';") ;; remove rows without data
-  (let* ((data-rows (sqlite-select elisa-db "SELECT rowid, data FROM data;"))
-	 (texts (mapcar #'cadr data-rows))
-	 (rowids (mapcar #'car data-rows))
-	 (embeddings (elisa-embeddings texts))
-	 (len (length rowids))
-	 (i 0))
-    ;; Recreate embeddings table
-    (sqlite-execute elisa-db (elisa-data-embeddings-drop-table-sql))
-    (sqlite-execute elisa-db (elisa-data-embeddings-create-table-sql))
-    ;; Recalculate embeddings
-    (with-sqlite-transaction elisa-db
-      (while (< i len)
-	(let ((rowid (nth i rowids))
-	      (embedding (nth i embeddings)))
-	  (sqlite-execute
-	   elisa-db
-	   (format "INSERT INTO data_embeddings(rowid, embedding) VALUES (%s, %s);"
-		   rowid (elisa-vector-to-sqlite embedding)))
-	  (setq i (1+ i)))))))
+  (let* ((db (elisa--db))
+	 (empty-ids (flatten-tree
+		     (sqlite-select db "SELECT rowid FROM data WHERE data = '';"))))
+    (when empty-ids
+      (with-sqlite-transaction db
+	(elisa--delete-data empty-ids)))
+    (let* ((data-rows (sqlite-select db "SELECT rowid, data FROM data;"))
+	   (texts (mapcar #'cadr data-rows))
+	   (rowids (mapcar #'car data-rows))
+	   (embeddings (when texts (elisa-embeddings texts)))
+	   (len (length rowids))
+	   (i 0))
+      (when (elisa--vss-extensions-available-p)
+	(sqlite-execute db (elisa-data-embeddings-drop-table-sql))
+	(sqlite-execute db (elisa-data-embeddings-create-table-sql))
+	(with-sqlite-transaction db
+	  (while (< i len)
+	    (let ((rowid (nth i rowids))
+		  (embedding (nth i embeddings)))
+	      (sqlite-execute
+	       db
+	       "INSERT INTO data_embeddings(rowid, embedding) VALUES (?, vector_from_json(json(?)));"
+	       (list rowid (json-encode embedding)))
+	      (setq i (1+ i)))))))))
 
 ;;;###autoload
 (defun elisa-async-recalculate-embeddings ()
@@ -1941,32 +2232,30 @@ Find similar quotes in COLLECTIONS and add it to context."
 
 (defvar elisa--research-theme nil)
 
-(defun elisa-research-extract-topics-async (text)
-  "Extract topics from TEXT asynchronously.
+(defun elisa-research-extract-topics-async (text &optional theme session-id)
+  "Extract topics from TEXT asynchronously for THEME and SESSION-ID.
 Set extracted topics to ellama session data."
   (interactive)
-  (ellama-extract-string-list-async
-   "topics"
-   (lambda (res)
-     (let ((session-data `(:elisa (:theme ,elisa--research-theme
-					  :topics ,(mapcar (lambda (topic)
-                                                             `(:topic ,topic :questions nil))
-							   res)))))
-       (setf (ellama-session-extra (with-current-buffer
-				       (ellama-get-session-buffer ellama--current-session-id)
-				     ellama--current-session))
-	     session-data)
-       (with-current-buffer (ellama-get-session-buffer ellama--current-session-id)
-	 (ellama--save-session))
-       (elisa-generate-questions)))
-   text))
+  (let ((active-theme (or theme elisa--research-theme))
+	(sid (or session-id ellama--current-session-id)))
+    (ellama-extract-string-list-async
+     "topics"
+     (lambda (res)
+       (let ((research-data
+	      (list :theme active-theme
+		    :topics (mapcar (lambda (topic)
+				      (list :topic topic :questions nil :answered-count 0))
+				    res)
+		    :processed-questions nil
+		    :step-count 0)))
+	 (elisa--set-session-research-data sid research-data)
+	 (elisa-generate-questions sid)))
+     text)))
 
-(defun elisa-generate-questions ()
-  "Generate questions for current topic in current research."
-  (when-let* ((session-id ellama--current-session-id)
-	      (session (with-current-buffer
-			   (ellama-get-session-buffer session-id)
-			 ellama--current-session))
+(defun elisa-generate-questions (&optional session-id)
+  "Generate questions for current topic in research session SESSION-ID."
+  (when-let* ((sid (or session-id ellama--current-session-id))
+	      (session (elisa--session-for-id sid))
 	      (research-data (plist-get (ellama-session-extra session) :elisa))
 	      (theme (plist-get research-data :theme))
 	      (topics (plist-get research-data :topics))
@@ -1980,16 +2269,30 @@ Set extracted topics to ellama session data."
 			    (ellama-extract-string-list-async
 			     "questions"
 			     (lambda (questions)
-			       (let* ((topic `(:topic ,topic-str :questions ,questions))
-				      (session-data `(:elisa (:theme ,theme
-								     :topics ,(cons topic other-topics)))))
-				 (setf (ellama-session-extra (with-current-buffer
-								 (ellama-get-session-buffer ellama--current-session-id)
-							       ellama--current-session))
-				       session-data)
-				 (with-current-buffer (ellama-get-session-buffer ellama--current-session-id)
-				   (ellama--save-session))
-				 (elisa-web-search (car questions))))
+			       (let* ((live-session (elisa--session-for-id sid))
+				      (live-data (when live-session
+						   (plist-get (ellama-session-extra live-session) :elisa)))
+				      (processed (plist-get (or live-data research-data) :processed-questions))
+				      (step-count (or (plist-get (or live-data research-data) :step-count) 0))
+				      (clean-questions (elisa-filter-strings questions))
+				      (new-topics (if clean-questions
+						      (cons (list :topic topic-str
+								  :questions clean-questions
+								  :answered-count 0)
+							    other-topics)
+						    other-topics))
+				      (new-data (list :theme theme
+						      :topics new-topics
+						      :processed-questions processed
+						      :step-count step-count)))
+				 (elisa--set-session-research-data sid new-data)
+				 (cond
+				  (clean-questions
+				   (elisa-web-search (car clean-questions) sid))
+				  (other-topics
+				   (elisa-generate-questions sid))
+				  (t
+				   (message "research for \"%s\" done" theme)))))
 			     res)))))
 
 ;;;###autoload
@@ -2018,7 +2321,9 @@ Set extracted topics to ellama session data."
 		theme)
 	       t
 	       :provider elisa-chat-provider
-	       :on-done #'elisa-research-extract-topics-async))
+	       :on-done (lambda (text)
+			  (elisa-research-extract-topics-async
+			   text theme ellama--current-session-id))))
 
 (provide 'elisa)
 ;;; elisa.el ends here.

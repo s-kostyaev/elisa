@@ -374,7 +374,7 @@ Example configuration.
 + ~elisa-reranker-similarity-threshold~:
     * Type: Float
     * Description: Similarity threshold for reranking. Quotes below this threshold will be filtered
-      out. If not set all ~ellama-limit~ quotes will be added to context.
+      out. If not set all ~elisa-limit~ quotes will be added to context.
     * Default: 0
 
 + ~elisa-reranker-limit~:
