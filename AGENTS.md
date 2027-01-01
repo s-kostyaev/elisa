@@ -14,6 +14,7 @@ Elisa is an Emacs Lisp RAG package backed by SQLite, FTS5, and optional `sqlite-
 - Run unit and invariant tests (temp DB only, never touches `~/.emacs.d/elisa/`): `make test`
 - Byte-compile with warnings as errors: `make lint`
 - Run full local check: `make check`
+- Run `ast-grep` Elisp lint rules and rule tests: `make check-ast`
 
 ## Safety Notes
 
