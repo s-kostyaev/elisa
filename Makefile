@@ -10,7 +10,7 @@ LOAD_PATH_EXPR = (progn \
     (add-to-list (quote load-path) "$(ELLAMA_DIR)")) \
   (add-to-list (quote load-path) default-directory))
 
-.PHONY: lint test check
+.PHONY: lint test check check-ast
 
 lint:
 	$(EMACS) -Q -batch \
@@ -25,5 +25,10 @@ test:
 		-l ert \
 		-l test/elisa-test.el \
 		-f ert-run-tests-batch-and-exit
+
+check-ast:
+	./scripts/ensure-ast-grep-grammars.sh --langs elisp
+	ast-grep test --custom-languages allow --skip-snapshot-tests
+	ast-grep scan --custom-languages allow --report-style medium .
 
 check: lint test

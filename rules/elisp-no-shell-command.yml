@@ -1,0 +1,12 @@
+id: elisp-no-shell-command
+language: elisp
+severity: error
+message: Avoid bare (shell-command ...) or (shell-command-to-string ...); use call-process or make-process with an explicit argv list.
+note: >-
+  Shell string interpolation risks command injection when filenames, URLs, or queries
+  contain shell metacharacters. Use `(call-process prog nil buf nil arg1 arg2)`,
+  `(call-process-region ...)`, or `(make-process :command (list prog arg1 arg2))`.
+rule:
+  any:
+    - pattern: (shell-command $$$ARGS)
+    - pattern: (shell-command-to-string $$$ARGS)

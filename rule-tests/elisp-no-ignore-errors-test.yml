@@ -1,0 +1,11 @@
+id: elisp-no-ignore-errors
+valid:
+  - |
+    (condition-case err
+        (sqlite-close elisa-db)
+      (error (message "Failed to close DB: %s" (error-message-string err))))
+invalid:
+  - (ignore-errors (sqlite-close elisa-db))
+  - |
+    (ignore-errors
+      (json-parse-string raw))
