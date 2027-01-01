@@ -1,0 +1,7 @@
+id: elisp-no-eval
+valid:
+  - (funcall handler payload)
+  - (symbol-value 'elisa-limit)
+invalid:
+  - (eval user-form)
+  - (eval (read input) t)

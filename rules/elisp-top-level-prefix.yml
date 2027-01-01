@@ -1,0 +1,35 @@
+id: elisp-top-level-prefix
+language: elisp
+severity: error
+files:
+  - elisa.el
+message: Top-level defun/defcustom/defvar symbol must use the `elisa-` namespace prefix.
+note: >-
+  docs/instructions.org: All function names, custom variables, and package-defined
+  variables in elisa.el must start with `elisa-` (or `elisa--` for internal helpers)
+  to prevent global Emacs namespace collisions. Bare forward declarations like
+  `(defvar external-sym)` without an initial value are allowed.
+rule:
+  any:
+    - all:
+        - kind: function_definition
+        - inside:
+            kind: source_file
+        - has:
+            field: name
+            not:
+              regex: '^elisa(-|$)'
+    - all:
+        - kind: list
+        - inside:
+            kind: source_file
+        - pattern: (defcustom $NAME $$$REST)
+    - all:
+        - kind: special_form
+        - inside:
+            kind: source_file
+        - pattern: (defvar $NAME $INIT $$$REST)
+constraints:
+  NAME:
+    not:
+      regex: '^elisa(-|$)'

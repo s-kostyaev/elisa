@@ -1,0 +1,31 @@
+id: elisp-top-level-prefix
+valid:
+  - |
+    (defun elisa-parse-file (collection-id path)
+      "Parse PATH into COLLECTION-ID."
+      nil)
+  - |
+    (defun elisa--helper (x)
+      x)
+  - |
+    (defcustom elisa-limit 5
+      "Maximum number of retrieved chunks."
+      :type 'natnum)
+  - |
+    (defvar elisa-db nil
+      "Active SQLite connection.")
+  - |
+    (defvar eww-accept-content-types)
+invalid:
+  - |
+    (defun helper-parse-chunk (raw)
+      raw)
+  - |
+    (defcustom my-custom-flag nil
+      "Unprefixed option."
+      :type 'boolean)
+  - |
+    (defvar unprefixed-state nil
+      "Unprefixed global variable.")
+  - |
+    (defvar another-global '(a b))

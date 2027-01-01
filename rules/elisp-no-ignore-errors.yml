@@ -1,0 +1,12 @@
+id: elisp-no-ignore-errors
+language: elisp
+severity: warning
+ignores:
+  - 'test/**'
+message: Avoid bare (ignore-errors ...); handle errors explicitly with (condition-case err ...).
+note: >-
+  Swallowing every error hides SQLite, network, and parser failures. Wrap risky
+  calls in `(condition-case err ...)` and report via `elisa--fail` or return a
+  deliberate fallback for specific error symbols.
+rule:
+  pattern: (ignore-errors $$$BODY)
