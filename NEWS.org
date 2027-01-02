@@ -1,3 +1,5 @@
+* Version 1.2.1
+- Mark ELISA as deprecated and document the replacement setup (~ellama~ with ~sandwalk~ / ~swq~, ~texiq~, ~oq~, and ~mq~).
 * Version 1.2.0
 - Add deep research workflow with deterministic state progression, step budgets, and headless report generation.
 - Make database initialization lazy (no load-time I/O or network calls) with lossless per-collection ~files~ table migration.

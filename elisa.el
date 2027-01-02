@@ -1,12 +1,12 @@
 ;;; elisa.el --- Emacs Lisp Information System Assistant -*- lexical-binding: t -*-
 
-;; Copyright (C) 2024, 2025 Free Software Foundation, Inc.
+;; Copyright (C) 2024-2027 Free Software Foundation, Inc.
 
 ;; Author: Sergey Kostyaev <sskostyaev@gmail.com>
 ;; URL: http://github.com/s-kostyaev/elisa
 ;; Keywords: help local tools
 ;; Package-Requires: ((emacs "29.2") (ellama "0.11.2") (llm "0.18.1") (async "1.9.8") (plz "0.9"))
-;; Version: 1.2.0
+;; Version: 1.2.1
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; Created: 18th Feb 2024
 
@@ -24,6 +24,14 @@
 ;; along with GNU Emacs.  If not, see <http://www.gnu.org/licenses/>.
 
 ;;; Commentary:
+;;
+;; NOTE: ELISA is deprecated and no longer maintained.  The package
+;; stays available so existing setups keep working, and no new
+;; features or fixes are planned.  For an actively maintained
+;; replacement, pair `ellama' (https://github.com/s-kostyaev/ellama)
+;; with `sandwalk' / `swq' (https://github.com/s-kostyaev/sandwalk)
+;; for web search, local files, PDFs, and multi-step research, and
+;; `texiq' (https://github.com/s-kostyaev/texiq) for GNU Info manuals.
 ;;
 ;; ELISA (Emacs Lisp Information System Assistant) is a system
 ;; designed to generate informative answers to user queries using a

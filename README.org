@@ -5,6 +5,32 @@
 [[https://stable.melpa.org/#/elisa][file:https://stable.melpa.org/packages/elisa-badge.svg]]
 [[https://elpa.gnu.org/packages/elisa.html][https://elpa.gnu.org/packages/elisa.svg]]
 
+** Status: Deprecated
+
+ELISA is no longer maintained.  The repository stays public so existing
+setups keep working, and I am not planning any new features or fixes.
+
+I stopped developing ELISA because I moved to a different way of doing
+retrieval in practice.  Chunking everything upfront into SQLite and
+~sqlite-vss~ (while keeping Ollama embeddings, Apache Tika, and a
+separate reranker running) turned out to be brittle and slow compared to
+letting an agent search and read documents directly through small CLI
+tools.
+
+If you want the setup that replaced ELISA for me, pair
+[[https://github.com/s-kostyaev/ellama][ellama]] with these tools:
+
+- [[https://github.com/s-kostyaev/sandwalk][sandwalk]] (and its stateless CLI ~swq~) for web search, page fetching,
+  local files, PDFs via Docling, optional local vector indexes via ~qmd~,
+  and multi-step research with saved snapshots and citations.
+- [[https://github.com/s-kostyaev/texiq][texiq]] for querying installed GNU Info manuals directly from Emacs
+  without indexing them first.
+- [[https://github.com/s-kostyaev/oq][oq]] for Org files and [[https://github.com/muqsitnawaz/mq][mq]] for Markdown, JSON, YAML, and office
+  documents.
+
+The [[https://github.com/s-kostyaev/ellama#recommended-cli-tools-and-skills][Recommended CLI Tools and Skills]] section in the ~ellama~ README
+shows how to install them and wire up their skills.
+
 ELISA (Emacs Lisp Information System Assistant) is a system designed
 to provide informative answers to user queries by leveraging a
 Retrieval Augmented Generation (RAG) approach.
